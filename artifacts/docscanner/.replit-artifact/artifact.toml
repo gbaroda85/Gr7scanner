@@ -1,0 +1,31 @@
+kind = "web"
+previewPath = "/"
+title = "DocScanner Pro"
+version = "1.0.0"
+id = "artifacts/docscanner"
+router = "path"
+
+[[integratedSkills]]
+name = "react-vite"
+version = "1.0.0"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 23155
+
+[services.development]
+run = "pnpm --filter @workspace/docscanner run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/docscanner", "run", "build" ]
+publicDir = "artifacts/docscanner/dist/public"
+serve = "static"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "23155"
+BASE_PATH = "/"

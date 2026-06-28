@@ -1,44 +1,64 @@
-# [Project name]
+# DocScanner Pro
 
-_Replace the heading above with the project's name, and this line with one sentence describing what this app does for users._
+A production-ready, mobile-first document scanning web application that runs entirely in the browser — no installation required. Rivals premium native scanner apps like Clear Scanner and OpenScanner with a premium glassmorphism + neon UI.
 
 ## Run & Operate
 
-- `pnpm --filter @workspace/api-server run dev` — run the API server (port 5000)
+- `pnpm --filter @workspace/docscanner run dev` — run the frontend (assigned port via workflow)
 - `pnpm run typecheck` — full typecheck across all packages
 - `pnpm run build` — typecheck + build all packages
-- `pnpm --filter @workspace/api-spec run codegen` — regenerate API hooks and Zod schemas from the OpenAPI spec
-- `pnpm --filter @workspace/db run push` — push DB schema changes (dev only)
-- Required env: `DATABASE_URL` — Postgres connection string
 
 ## Stack
 
-- pnpm workspaces, Node.js 24, TypeScript 5.9
-- API: Express 5
-- DB: PostgreSQL + Drizzle ORM
-- Validation: Zod (`zod/v4`), `drizzle-zod`
-- API codegen: Orval (from OpenAPI spec)
-- Build: esbuild (CJS bundle)
+- pnpm workspaces, Node.js 24, TypeScript 5.9 (strict)
+- Frontend: React + Vite + Tailwind CSS + Framer Motion
+- Storage: Dexie.js (IndexedDB) — fully offline, zero data loss
+- OCR: Tesseract.js (Web Worker, multi-language)
+- PDF: jsPDF + pdf-lib
+- Export: JSZip, file-saver
+- Routing: wouter
+- Icons: lucide-react
+- UI: shadcn/ui components
+- Theme: next-themes (dark/light/system)
 
 ## Where things live
 
-_Populate as you build — short repo map plus pointers to the source-of-truth file for DB schema, API contracts, theme files, etc._
+- `artifacts/docscanner/src/pages/` — page components (Dashboard, Scanner, Editor, etc.)
+- `artifacts/docscanner/src/components/` — reusable UI components
+- `artifacts/docscanner/src/lib/` — core services (db, imageProcessor, ocrService, pdfService, exportService)
+- `artifacts/docscanner/src/contexts/` — React context providers
+- `artifacts/docscanner/src/hooks/` — custom React hooks
 
 ## Architecture decisions
 
-_Populate as you build — non-obvious choices a reader couldn't infer from the code (3-5 bullets)._
+- **Pure frontend** — no backend server needed; all scanning, OCR, and PDF generation runs client-side in the browser
+- **IndexedDB via Dexie.js** — structured local storage for scans, pages (base64), folders, tags; survives browser refresh
+- **Canvas API for image processing** — GPU-accelerated via CSS filters + pixel manipulation fallback; Web Workers for heavy OCR tasks
+- **Tesseract.js worker pool** — OCR runs in a Web Worker to avoid blocking the UI thread
+- **jsPDF for PDF generation** — client-side PDF assembly with embedded images, metadata, watermarks, and optional password
 
 ## Product
 
-_Describe the high-level user-facing capabilities of this app once they exist._
+- **Scan** — camera capture with edge detection overlay, perspective correction, and auto-enhancement
+- **Edit** — full suite: brightness, contrast, saturation, temperature, sharpen, denoise, crop, rotate, flip, plus 10+ filter modes
+- **OCR** — Tesseract.js with English, Hindi, Gujarati, and 6 more languages; searchable, editable, exportable
+- **Export** — PDF (A4/Letter/Legal/A3/A5, portrait/landscape, margins, DPI, quality, password), JPG, PNG, WEBP, TXT, ZIP
+- **Organize** — folders, favorites, tags, archive, trash with restore, batch operations
+- **Search** — full-text OCR search across all scans
 
 ## User preferences
 
-_Populate as you build — explicit user instructions worth remembering across sessions._
+- Dark mode by default (glassmorphism + neon purple/cyan palette)
+- Mobile-first layout with bottom nav; desktop sidebar
+- No emojis in UI
 
 ## Gotchas
 
-_Populate as you build — sharp edges, "always run X before Y" rules._
+- Camera access requires HTTPS or localhost; on Replit preview this works fine
+- Tesseract.js downloads language data on first OCR use (~4-10 MB per language)
+- HEIC import requires browser support (Safari only natively); HEIC files may need a polyfill on Chrome
+- Large file processing (>50 MB) should use chunked canvas operations to avoid memory pressure
+- Base64-encoded pages stored in IndexedDB can grow large; storage analytics page shows usage
 
 ## Pointers
 
