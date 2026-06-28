@@ -75,11 +75,14 @@
     "zod": "catalog:"
   },
   "dependencies": {
+    "@types/file-saver": "^2.0.7",
+    "browser-image-compression": "^2.0.2",
     "dexie": "^4.4.4",
     "dexie-react-hooks": "^4.4.0",
     "file-saver": "^2.0.5",
     "jspdf": "^4.2.1",
     "jszip": "^3.10.1",
+    "pdf-lib": "^1.17.1",
     "tesseract.js": "^7.0.0"
   }
 }

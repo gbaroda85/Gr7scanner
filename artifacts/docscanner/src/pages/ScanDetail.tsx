@@ -52,9 +52,9 @@ export default function ScanDetail() {
     if (scan && scan.pages.length > 0) {
       setIsOCRing(true);
       try {
-        const text = await extractText(scan.pages[0].imageData);
-        await db.scans.update(scan.id!, { ocrText: text, ocrCompleted: true });
-        setScan({ ...scan, ocrText: text, ocrCompleted: true });
+        const result = await extractText(scan.pages[0].imageData);
+        await db.scans.update(scan.id!, { ocrText: result.text, ocrCompleted: true });
+        setScan({ ...scan, ocrText: result.text, ocrCompleted: true });
         toast({ title: "Text Extracted", description: "OCR completed successfully" });
       } catch (err) {
         toast({ title: "OCR Failed", description: "Could not extract text", variant: "destructive" });
