@@ -7,7 +7,7 @@ import { DEFAULT_EDITS, DocumentType, QualityPreset, ScanPage } from '@/lib/db';
 import { useToast } from '@/hooks/use-toast';
 import {
   X, Camera, Image as ImageIcon, Zap, ZapOff, ChevronDown, ChevronUp,
-  Upload, FileInput, ClipboardPaste, Settings2,
+  Upload, ClipboardPaste, Settings2,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 
@@ -24,16 +24,26 @@ const DOC_TYPES: { id: DocumentType; label: string }[] = [
 ];
 
 const QUALITY_PRESETS: { id: QualityPreset; label: string; jpeg: number }[] = [
-  { id: 'fast',     label: 'Fast',    jpeg: 0.70 },
-  { id: 'standard', label: 'Std',     jpeg: 0.85 },
-  { id: 'high',     label: 'High',    jpeg: 0.92 },
-  { id: 'ultra_hd', label: 'Ultra',   jpeg: 1.00 },
+  { id: 'fast',     label: 'Fast',  jpeg: 0.70 },
+  { id: 'standard', label: 'Std',   jpeg: 0.85 },
+  { id: 'high',     label: 'High',  jpeg: 0.92 },
+  { id: 'ultra_hd', label: 'Ultra', jpeg: 1.00 },
 ];
 
 interface Point { x: number; y: number; }
 
 function clampPoint(p: Point, vw: number, vh: number): Point {
   return { x: Math.max(0, Math.min(vw, p.x)), y: Math.max(0, Math.min(vh, p.y)) };
+}
+
+/** Convert video-space corners → overlay-canvas-space corners */
+function toCanvas(corners: Point[], vw: number, vh: number, cw: number, ch: number): Point[] {
+  return corners.map(c => ({ x: c.x * cw / vw, y: c.y * ch / vh }));
+}
+
+/** Convert overlay-canvas-space point → video-space */
+function toVideo(p: Point, vw: number, vh: number, cw: number, ch: number): Point {
+  return { x: p.x * vw / cw, y: p.y * vh / ch };
 }
 
 export default function Scanner() {
@@ -47,13 +57,14 @@ export default function Scanner() {
   const streamRef = useRef<MediaStream | null>(null);
   const [cameraError, setCameraError] = useState<string>('');
   const [cameraReady, setCameraReady] = useState(false);
-  const [flashOn, setFlashOn] = useState(false);
   const [autoDetect, setAutoDetect] = useState(true);
 
-  // Edge detection corners (in video pixel space)
+  // Corners are stored in VIDEO pixel space
   const [corners, setCorners] = useState<Point[]>([]);
-  const [draggingCorner, setDraggingCorner] = useState<number | null>(null);
-  const detectionTimer = useRef<number>(0);
+  // Which corner index is being dragged (-1 = none)
+  const draggingIdx = useRef<number>(-1);
+  // Pause auto-detect while user is manually dragging
+  const isDragging = useRef(false);
 
   // UI state
   const [isCapturing, setIsCapturing] = useState(false);
@@ -63,52 +74,82 @@ export default function Scanner() {
 
   // File input
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [isDragging, setIsDragging] = useState(false);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
 
-  // Start camera
+  // ── Camera start ────────────────────────────────────────────────────────────
   const startCamera = useCallback(async () => {
     try {
-      const constraints: MediaStreamConstraints = {
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-        },
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
         audio: false,
-      };
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      });
       streamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
-        videoRef.current.onloadedmetadata = () => {
-          setCameraReady(true);
-        };
+        videoRef.current.onloadedmetadata = () => setCameraReady(true);
       }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Camera access denied';
-      setCameraError(msg);
+    } catch (err) {
+      setCameraError(err instanceof Error ? err.message : 'Camera access denied');
     }
   }, []);
 
   useEffect(() => {
     startCamera();
-    return () => {
-      streamRef.current?.getTracks().forEach(t => t.stop());
-      clearInterval(detectionTimer.current);
-    };
+    return () => { streamRef.current?.getTracks().forEach(t => t.stop()); };
   }, [startCamera]);
 
-  // Auto edge detection every 600ms
+  // ── Canvas size sync ────────────────────────────────────────────────────────
+  const syncOverlaySize = useCallback(() => {
+    const vid = videoRef.current, oc = overlayCanvasRef.current;
+    if (!vid || !oc) return;
+    const { width, height } = vid.getBoundingClientRect();
+    if (width > 0 && height > 0) {
+      oc.width = Math.round(width);
+      oc.height = Math.round(height);
+    }
+  }, []);
+
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    const obs = new ResizeObserver(syncOverlaySize);
+    obs.observe(vid);
+    return () => obs.disconnect();
+  }, [syncOverlaySize]);
+
+  // ── Set default corners as soon as camera is ready ─────────────────────────
+  useEffect(() => {
+    if (!cameraReady) return;
+    // Small delay to ensure video dimensions are populated
+    const t = setTimeout(() => {
+      const vid = videoRef.current;
+      if (!vid) return;
+      syncOverlaySize();
+      const vw = vid.videoWidth || 1280;
+      const vh = vid.videoHeight || 720;
+      const pad = 0.1; // 10% inset from edges
+      setCorners([
+        { x: vw * pad,       y: vh * pad       }, // TL
+        { x: vw * (1 - pad), y: vh * pad       }, // TR
+        { x: vw * (1 - pad), y: vh * (1 - pad) }, // BR
+        { x: vw * pad,       y: vh * (1 - pad) }, // BL
+      ]);
+    }, 200);
+    return () => clearTimeout(t);
+  }, [cameraReady, syncOverlaySize]);
+
+  // ── Auto edge detection every 700 ms ───────────────────────────────────────
   useEffect(() => {
     if (!cameraReady || !autoDetect) return;
     const run = () => {
-      if (!videoRef.current || videoRef.current.readyState < 2) return;
-      const vw = videoRef.current.videoWidth;
-      const vh = videoRef.current.videoHeight;
+      if (isDragging.current) return; // don't override manual corners while dragging
+      const vid = videoRef.current;
+      if (!vid || vid.readyState < 2) return;
+      const vw = vid.videoWidth, vh = vid.videoHeight;
       if (!vw || !vh) return;
       const tmp = document.createElement('canvas');
       tmp.width = vw; tmp.height = vh;
-      tmp.getContext('2d')!.drawImage(videoRef.current, 0, 0);
+      tmp.getContext('2d')!.drawImage(vid, 0, 0);
       const detected = detectDocumentCorners(tmp);
       if (detected.length === 4) setCorners(detected);
     };
@@ -117,128 +158,124 @@ export default function Scanner() {
     return () => clearInterval(id);
   }, [cameraReady, autoDetect]);
 
-  // Draw edge detection overlay
+  // ── Draw overlay ────────────────────────────────────────────────────────────
   useEffect(() => {
     const oc = overlayCanvasRef.current;
     const vid = videoRef.current;
     if (!oc || !vid || corners.length !== 4) return;
     const vw = vid.videoWidth || 1, vh = vid.videoHeight || 1;
-    const dw = oc.width, dh = oc.height;
-    const scaleX = dw / vw, scaleY = dh / vh;
+    const cw = oc.width, ch = oc.height;
+    const sc = toCanvas(corners, vw, vh, cw, ch);
     const ctx = oc.getContext('2d')!;
-    ctx.clearRect(0, 0, dw, dh);
-    // Polygon fill
-    const sc = corners.map(c => ({ x: c.x * scaleX, y: c.y * scaleY }));
+    ctx.clearRect(0, 0, cw, ch);
+
+    // Filled polygon
     ctx.beginPath();
     ctx.moveTo(sc[0].x, sc[0].y);
     sc.forEach((p, i) => { if (i > 0) ctx.lineTo(p.x, p.y); });
     ctx.closePath();
-    ctx.fillStyle = 'rgba(139,92,246,0.12)';
+    ctx.fillStyle = 'rgba(139,92,246,0.15)';
     ctx.fill();
     ctx.strokeStyle = '#8b5cf6';
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 2.5;
     ctx.setLineDash([8, 4]);
     ctx.stroke();
     ctx.setLineDash([]);
-    // Corner circles
+
+    // Corner handles — larger so they're easier to tap
     sc.forEach((p, i) => {
+      // Outer ring
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 18, 0, Math.PI * 2);
+      ctx.fillStyle = draggingIdx.current === i ? 'rgba(34,211,238,0.25)' : 'rgba(139,92,246,0.2)';
+      ctx.fill();
+      // Inner dot
       ctx.beginPath();
       ctx.arc(p.x, p.y, 10, 0, Math.PI * 2);
-      ctx.fillStyle = draggingCorner === i ? '#22d3ee' : '#8b5cf6';
+      ctx.fillStyle = draggingIdx.current === i ? '#22d3ee' : '#8b5cf6';
       ctx.fill();
       ctx.strokeStyle = '#fff';
-      ctx.lineWidth = 2;
+      ctx.lineWidth = 2.5;
       ctx.stroke();
     });
-  }, [corners, draggingCorner]);
+  }, [corners]);
 
-  // Corner dragging
-  const getVideoScale = () => {
-    if (!videoRef.current || !overlayCanvasRef.current) return { sx: 1, sy: 1 };
-    const oc = overlayCanvasRef.current;
-    const vw = videoRef.current.videoWidth || 1;
-    const vh = videoRef.current.videoHeight || 1;
-    return { sx: vw / oc.width, sy: vh / oc.height };
-  };
-
-  const onOverlayMouseDown = useCallback((e: React.MouseEvent) => {
+  // ── Unified pointer drag (works for mouse AND touch) ────────────────────────
+  const onPointerDown = useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
     if (corners.length !== 4) return;
-    const rect = overlayCanvasRef.current!.getBoundingClientRect();
-    const mx = (e.clientX - rect.left) * (overlayCanvasRef.current!.width / rect.width);
-    const my = (e.clientY - rect.top) * (overlayCanvasRef.current!.height / rect.height);
-    const { sx, sy } = getVideoScale();
-    const sc = corners.map(c => ({ x: c.x / sx, y: c.y / sy }));
-    const hit = sc.findIndex(p => Math.hypot(p.x - mx, p.y - my) < 20);
-    if (hit >= 0) {
-      setDraggingCorner(hit);
-      const onMove = (me: MouseEvent) => {
-        if (!overlayCanvasRef.current) return;
-        const r2 = overlayCanvasRef.current.getBoundingClientRect();
-        const nx = (me.clientX - r2.left) * (overlayCanvasRef.current.width / r2.width);
-        const ny = (me.clientY - r2.top) * (overlayCanvasRef.current.height / r2.height);
-        const vw = videoRef.current?.videoWidth ?? 1, vh = videoRef.current?.videoHeight ?? 1;
-        const { sx: sx2, sy: sy2 } = getVideoScale();
-        setCorners(prev => {
-          const next = [...prev];
-          next[hit] = clampPoint({ x: nx * sx2, y: ny * sy2 }, vw, vh);
-          return next;
-        });
-      };
-      const onUp = () => {
-        setDraggingCorner(null);
-        window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('mouseup', onUp);
-      };
-      window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', onUp);
-    }
-  }, [corners]);
+    const oc = overlayCanvasRef.current;
+    const vid = videoRef.current;
+    if (!oc || !vid) return;
 
-  // Touch drag for corners
-  const onOverlayTouchStart = useCallback((e: React.TouchEvent) => {
-    if (corners.length !== 4 || !overlayCanvasRef.current) return;
-    const touch = e.touches[0];
-    const rect = overlayCanvasRef.current.getBoundingClientRect();
-    const mx = (touch.clientX - rect.left) * (overlayCanvasRef.current.width / rect.width);
-    const my = (touch.clientY - rect.top) * (overlayCanvasRef.current.height / rect.height);
-    const { sx, sy } = getVideoScale();
-    const sc = corners.map(c => ({ x: c.x / sx, y: c.y / sy }));
-    const hit = sc.findIndex(p => Math.hypot(p.x - mx, p.y - my) < 30);
+    const rect = oc.getBoundingClientRect();
+    const px = (e.clientX - rect.left) * (oc.width / rect.width);
+    const py = (e.clientY - rect.top) * (oc.height / rect.height);
+
+    const vw = vid.videoWidth || 1, vh = vid.videoHeight || 1;
+    const sc = toCanvas(corners, vw, vh, oc.width, oc.height);
+
+    // Hit test — 44px tap target radius (Apple HIG recommendation)
+    const hit = sc.findIndex(p => Math.hypot(p.x - px, p.y - py) < 44);
     if (hit < 0) return;
-    setDraggingCorner(hit);
-    const onMove = (me: TouchEvent) => {
-      if (!overlayCanvasRef.current) return;
-      const t = me.touches[0];
-      const r2 = overlayCanvasRef.current.getBoundingClientRect();
-      const nx = (t.clientX - r2.left) * (overlayCanvasRef.current.width / r2.width);
-      const ny = (t.clientY - r2.top) * (overlayCanvasRef.current.height / r2.height);
-      const vw = videoRef.current?.videoWidth ?? 1, vh = videoRef.current?.videoHeight ?? 1;
-      const { sx: sx2, sy: sy2 } = getVideoScale();
-      setCorners(prev => {
-        const next = [...prev];
-        next[hit] = clampPoint({ x: nx * sx2, y: ny * sy2 }, vw, vh);
-        return next;
-      });
-    };
-    const onEnd = () => {
-      setDraggingCorner(null);
-      window.removeEventListener('touchmove', onMove);
-      window.removeEventListener('touchend', onEnd);
-    };
-    window.addEventListener('touchmove', onMove, { passive: true });
-    window.addEventListener('touchend', onEnd);
+
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId); // keeps events flowing even when pointer leaves canvas
+    draggingIdx.current = hit;
+    isDragging.current = true;
   }, [corners]);
 
+  const onPointerMove = useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (draggingIdx.current < 0) return;
+    const oc = overlayCanvasRef.current;
+    const vid = videoRef.current;
+    if (!oc || !vid) return;
+
+    e.preventDefault();
+    const rect = oc.getBoundingClientRect();
+    const px = (e.clientX - rect.left) * (oc.width / rect.width);
+    const py = (e.clientY - rect.top) * (oc.height / rect.height);
+
+    const vw = vid.videoWidth || 1, vh = vid.videoHeight || 1;
+    const newVidPoint = clampPoint(toVideo({ x: px, y: py }, vw, vh, oc.width, oc.height), vw, vh);
+
+    setCorners(prev => {
+      const next = [...prev];
+      next[draggingIdx.current] = newVidPoint;
+      return next;
+    });
+  }, []);
+
+  const onPointerUp = useCallback(() => {
+    draggingIdx.current = -1;
+    // Keep isDragging.current = true for 1.5s so auto-detect doesn't immediately reset
+    setTimeout(() => { isDragging.current = false; }, 1500);
+  }, []);
+
+  // ── Reset corners to full frame ─────────────────────────────────────────────
+  const resetCorners = useCallback(() => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    const vw = vid.videoWidth || 1280, vh = vid.videoHeight || 720;
+    const pad = 0.05;
+    setCorners([
+      { x: vw * pad,       y: vh * pad       },
+      { x: vw * (1 - pad), y: vh * pad       },
+      { x: vw * (1 - pad), y: vh * (1 - pad) },
+      { x: vw * pad,       y: vh * (1 - pad) },
+    ]);
+  }, []);
+
+  // ── Capture ─────────────────────────────────────────────────────────────────
   const captureFrame = useCallback(async (sourceImageUrl?: string): Promise<string> => {
     let imgUrl = sourceImageUrl;
     if (!imgUrl) {
-      if (!videoRef.current) throw new Error('No camera');
-      const vw = videoRef.current.videoWidth, vh = videoRef.current.videoHeight;
+      const vid = videoRef.current;
+      if (!vid) throw new Error('No camera');
+      const vw = vid.videoWidth, vh = vid.videoHeight;
       const tmp = document.createElement('canvas');
       tmp.width = vw; tmp.height = vh;
-      tmp.getContext('2d')!.drawImage(videoRef.current, 0, 0);
+      tmp.getContext('2d')!.drawImage(vid, 0, 0);
       const jq = QUALITY_PRESETS.find(q => q.id === quality)?.jpeg ?? 0.92;
-      // Apply perspective correction if corners detected
       if (corners.length === 4) {
         const corrected = applyPerspectiveTransform(tmp, corners);
         imgUrl = corrected.toDataURL('image/jpeg', jq);
@@ -247,7 +284,7 @@ export default function Scanner() {
       }
     }
     return imgUrl;
-  }, [videoRef, corners, quality]);
+  }, [corners, quality]);
 
   const saveScanAndNavigate = useCallback(async (imageUrl: string) => {
     const thumb = await generateThumbnail(imageUrl, 300);
@@ -261,18 +298,11 @@ export default function Scanner() {
     };
     const scanId = await addScan({
       name: `Scan_${new Date().toLocaleDateString('en', { month: 'short', day: '2-digit' })}_${Date.now().toString(36).slice(-4).toUpperCase()}`,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-      tags: [],
-      isFavorite: false,
-      isPinned: false,
-      isArchived: false,
-      isDeleted: false,
-      documentType: docType,
-      ocrCompleted: false,
-      quality,
-      thumbnail: thumb,
-      pages: [page],
+      createdAt: new Date(), updatedAt: new Date(),
+      tags: [], isFavorite: false, isPinned: false,
+      isArchived: false, isDeleted: false,
+      documentType: docType, ocrCompleted: false,
+      quality, thumbnail: thumb, pages: [page],
     });
     setLocation(`/edit/${scanId}`);
   }, [addScan, docType, quality, setLocation]);
@@ -289,7 +319,7 @@ export default function Scanner() {
     }
   }, [isCapturing, captureFrame, saveScanAndNavigate, toast]);
 
-  // File upload handler
+  // ── File / paste / drop ─────────────────────────────────────────────────────
   const processFile = useCallback(async (file: File) => {
     if (!file.type.startsWith('image/') && file.type !== 'application/pdf') {
       toast({ title: 'Unsupported file', description: 'Please select an image file.', variant: 'destructive' });
@@ -306,16 +336,13 @@ export default function Scanner() {
 
   const handleFileChange = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
-    if (files.length === 0) return;
     for (const f of files) await processFile(f);
     e.target.value = '';
   }, [processFile]);
 
-  // Clipboard paste
   useEffect(() => {
     const onPaste = async (e: ClipboardEvent) => {
-      const items = Array.from(e.clipboardData?.items ?? []);
-      for (const item of items) {
+      for (const item of Array.from(e.clipboardData?.items ?? [])) {
         if (item.type.startsWith('image/')) {
           const file = item.getAsFile();
           if (file) { await processFile(file); break; }
@@ -326,61 +353,47 @@ export default function Scanner() {
     return () => window.removeEventListener('paste', onPaste);
   }, [processFile]);
 
-  // Drag-and-drop
-  const handleDragOver = (e: React.DragEvent) => { e.preventDefault(); setIsDragging(true); };
-  const handleDragLeave = () => setIsDragging(false);
   const handleDrop = async (e: React.DragEvent) => {
-    e.preventDefault(); setIsDragging(false);
-    const files = Array.from(e.dataTransfer.files);
-    for (const f of files) await processFile(f);
+    e.preventDefault(); setIsDraggingFile(false);
+    for (const f of Array.from(e.dataTransfer.files)) await processFile(f);
   };
-
-  // Sync overlay canvas size with video display size
-  const syncOverlaySize = useCallback(() => {
-    const vid = videoRef.current, oc = overlayCanvasRef.current;
-    if (!vid || !oc) return;
-    oc.width = vid.clientWidth; oc.height = vid.clientHeight;
-  }, []);
-
-  useEffect(() => {
-    const vid = videoRef.current;
-    if (!vid) return;
-    const obs = new ResizeObserver(syncOverlaySize);
-    obs.observe(vid);
-    return () => obs.disconnect();
-  }, [syncOverlaySize]);
 
   return (
     <div
-      className={`fixed inset-0 bg-black z-50 flex flex-col ${isDragging ? 'ring-4 ring-primary' : ''}`}
-      onDragOver={handleDragOver}
-      onDragLeave={handleDragLeave}
+      className={`fixed inset-0 bg-black z-50 flex flex-col ${isDraggingFile ? 'ring-4 ring-primary' : ''}`}
+      onDragOver={e => { e.preventDefault(); setIsDraggingFile(true); }}
+      onDragLeave={() => setIsDraggingFile(false)}
       onDrop={handleDrop}
     >
-      {/* Hidden file input */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="image/*,application/pdf"
-        multiple
-        className="sr-only"
-        onChange={handleFileChange}
-        data-testid="file-input"
-      />
+      <input ref={fileInputRef} type="file" accept="image/*,application/pdf" multiple
+        className="sr-only" onChange={handleFileChange} />
 
       {/* Top bar */}
-      <div className="flex-shrink-0 h-16 flex items-center justify-between px-4 z-10 bg-gradient-to-b from-black/80 to-transparent absolute top-0 inset-x-0">
-        <Button variant="ghost" size="icon" className="rounded-full bg-black/40 text-white hover:bg-black/60"
-          onClick={() => setLocation('/')} data-testid="button-close-scanner">
+      <div className="flex-shrink-0 h-16 flex items-center justify-between px-4 z-10
+                      bg-gradient-to-b from-black/80 to-transparent absolute top-0 inset-x-0">
+        <Button variant="ghost" size="icon"
+          className="rounded-full bg-black/40 text-white hover:bg-black/60"
+          onClick={() => setLocation('/')}>
           <X size={22} />
         </Button>
         <div className="flex gap-2">
-          <Button variant="ghost" size="icon" className="rounded-full bg-black/40 text-white hover:bg-black/60"
-            onClick={() => setAutoDetect(!autoDetect)} data-testid="button-auto-detect">
+          <Button variant="ghost" size="icon"
+            className="rounded-full bg-black/40 text-white hover:bg-black/60"
+            onClick={() => setAutoDetect(v => !v)}
+            title={autoDetect ? 'Auto-detect on' : 'Auto-detect off'}>
             {autoDetect ? <Zap size={18} className="text-primary" /> : <ZapOff size={18} />}
           </Button>
-          <Button variant="ghost" size="icon" className="rounded-full bg-black/40 text-white hover:bg-black/60"
-            onClick={() => setShowControls(!showControls)} data-testid="button-settings">
+          {/* Reset corners button */}
+          {corners.length === 4 && (
+            <Button variant="ghost" size="sm"
+              className="rounded-full bg-black/40 text-white hover:bg-black/60 text-xs px-3"
+              onClick={resetCorners}>
+              Reset
+            </Button>
+          )}
+          <Button variant="ghost" size="icon"
+            className="rounded-full bg-black/40 text-white hover:bg-black/60"
+            onClick={() => setShowControls(v => !v)}>
             <Settings2 size={18} />
           </Button>
         </div>
@@ -392,28 +405,29 @@ export default function Scanner() {
           <div className="flex flex-col items-center gap-4 text-white text-center p-8">
             <Camera size={48} className="opacity-50" />
             <p className="text-sm opacity-70">{cameraError}</p>
-            <p className="text-xs opacity-50">Camera permission is required, or upload a file instead.</p>
-            <Button variant="outline" className="text-white border-white/40" onClick={() => fileInputRef.current?.click()}>
+            <p className="text-xs opacity-50">Camera permission required, or upload a file instead.</p>
+            <Button variant="outline" className="text-white border-white/40"
+              onClick={() => fileInputRef.current?.click()}>
               <Upload size={16} className="mr-2" />Upload File
             </Button>
           </div>
         ) : (
           <>
-            <video
-              ref={videoRef}
-              autoPlay playsInline muted
-              className="w-full h-full object-cover"
-              data-testid="camera-feed"
-            />
-            {/* Edge detection overlay */}
+            <video ref={videoRef} autoPlay playsInline muted
+              className="w-full h-full object-cover" />
+
+            {/* Edge detection overlay — handles ALL pointer interaction */}
             <canvas
               ref={overlayCanvasRef}
-              className="absolute inset-0 w-full h-full pointer-events-auto touch-none"
-              onMouseDown={onOverlayMouseDown}
-              onTouchStart={onOverlayTouchStart}
-              data-testid="edge-overlay"
+              className="absolute inset-0 w-full h-full"
+              style={{ touchAction: 'none', cursor: corners.length === 4 ? 'crosshair' : 'default' }}
+              onPointerDown={onPointerDown}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerUp}
+              onPointerCancel={onPointerUp}
             />
-            {/* Document guide corners (when no detection) */}
+
+            {/* Guide corners when no detection yet */}
             {corners.length === 0 && (
               <div className="absolute inset-6 pointer-events-none flex flex-col justify-between">
                 <div className="flex justify-between">
@@ -435,6 +449,16 @@ export default function Scanner() {
                 </div>
               </div>
             )}
+
+            {/* Hint label when corners are shown */}
+            {corners.length === 4 && (
+              <div className="absolute bottom-4 left-1/2 -translate-x-1/2 pointer-events-none">
+                <div className="px-3 py-1 rounded-full bg-black/60 backdrop-blur text-white/70 text-xs">
+                  Drag corners to adjust crop area
+                </div>
+              </div>
+            )}
+
             {/* Capture flash */}
             <AnimatePresence>
               {isCapturing && (
@@ -445,9 +469,10 @@ export default function Scanner() {
                 />
               )}
             </AnimatePresence>
-            {/* Drag overlay */}
+
+            {/* Drop overlay */}
             <AnimatePresence>
-              {isDragging && (
+              {isDraggingFile && (
                 <motion.div
                   initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
                   className="absolute inset-0 bg-primary/20 border-4 border-primary flex items-center justify-center z-30"
@@ -462,12 +487,14 @@ export default function Scanner() {
           </>
         )}
 
-        {/* Controls panel (slideup) */}
+        {/* Controls panel */}
         <AnimatePresence>
           {showControls && (
             <motion.div
-              initial={{ y: 200, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: 200, opacity: 0 }}
-              className="absolute bottom-0 left-0 right-0 bg-black/90 backdrop-blur-lg p-4 rounded-t-2xl border-t border-white/10 z-30"
+              initial={{ y: 200, opacity: 0 }} animate={{ y: 0, opacity: 1 }}
+              exit={{ y: 200, opacity: 0 }}
+              className="absolute bottom-0 left-0 right-0 bg-black/90 backdrop-blur-lg p-4
+                         rounded-t-2xl border-t border-white/10 z-30"
             >
               <div className="space-y-4">
                 <div>
@@ -475,8 +502,11 @@ export default function Scanner() {
                   <div className="flex flex-wrap gap-2">
                     {DOC_TYPES.map(t => (
                       <button key={t.id} onClick={() => setDocType(t.id)}
-                        data-testid={`doctype-${t.id}`}
-                        className={`px-3 py-1 rounded-full text-xs font-medium border transition-all ${docType === t.id ? 'bg-primary border-primary text-white' : 'border-white/20 text-white/60 hover:border-white/40'}`}>
+                        className={`px-3 py-1 rounded-full text-xs font-medium border transition-all ${
+                          docType === t.id
+                            ? 'bg-primary border-primary text-white'
+                            : 'border-white/20 text-white/60 hover:border-white/40'
+                        }`}>
                         {t.label}
                       </button>
                     ))}
@@ -487,8 +517,11 @@ export default function Scanner() {
                   <div className="flex gap-2">
                     {QUALITY_PRESETS.map(q => (
                       <button key={q.id} onClick={() => setQuality(q.id)}
-                        data-testid={`quality-${q.id}`}
-                        className={`flex-1 py-1.5 rounded-lg text-xs font-medium border transition-all ${quality === q.id ? 'bg-primary/80 border-primary text-white' : 'border-white/20 text-white/60 hover:border-white/40'}`}>
+                        className={`flex-1 py-1.5 rounded-lg text-xs font-medium border transition-all ${
+                          quality === q.id
+                            ? 'bg-primary/80 border-primary text-white'
+                            : 'border-white/20 text-white/60 hover:border-white/40'
+                        }`}>
                         {q.label}
                       </button>
                     ))}
@@ -501,16 +534,17 @@ export default function Scanner() {
       </div>
 
       {/* Bottom bar */}
-      <div className="flex-shrink-0 h-28 bg-black flex items-center justify-between px-6 pb-safe">
-        {/* Gallery / upload */}
+      <div className="flex-shrink-0 h-28 bg-black flex items-center justify-between px-6">
+        {/* Upload / paste */}
         <div className="flex flex-col gap-2">
-          <Button variant="ghost" size="icon" className="rounded-xl bg-white/10 text-white w-12 h-12"
-            onClick={() => fileInputRef.current?.click()} data-testid="button-upload">
+          <Button variant="ghost" size="icon"
+            className="rounded-xl bg-white/10 text-white w-12 h-12"
+            onClick={() => fileInputRef.current?.click()}>
             <ImageIcon size={22} />
           </Button>
-          <Button variant="ghost" size="icon" className="rounded-xl bg-white/10 text-white w-12 h-12"
-            onClick={() => { toast({ title: 'Paste', description: 'Use Ctrl+V to paste from clipboard.' }); }}
-            data-testid="button-paste">
+          <Button variant="ghost" size="icon"
+            className="rounded-xl bg-white/10 text-white w-12 h-12"
+            onClick={() => toast({ title: 'Paste', description: 'Use Ctrl+V / Cmd+V to paste.' })}>
             <ClipboardPaste size={20} />
           </Button>
         </div>
@@ -520,15 +554,18 @@ export default function Scanner() {
           whileTap={{ scale: 0.9 }}
           onClick={handleCapture}
           disabled={isCapturing || !!cameraError}
-          data-testid="button-capture"
-          className="w-20 h-20 rounded-full border-4 border-white/40 p-1.5 flex items-center justify-center disabled:opacity-50 scan-pulse"
+          className="w-20 h-20 rounded-full border-4 border-white/40 p-1.5
+                     flex items-center justify-center disabled:opacity-50 scan-pulse"
         >
-          <div className="w-full h-full rounded-full bg-gradient-to-br from-[var(--neon-purple)] to-[var(--neon-cyan)] shadow-[var(--neon-glow-purple)]" />
+          <div className="w-full h-full rounded-full bg-gradient-to-br
+                          from-[var(--neon-purple)] to-[var(--neon-cyan)]
+                          shadow-[var(--neon-glow-purple)]" />
         </motion.button>
 
         {/* Controls toggle */}
-        <Button variant="ghost" size="icon" className="rounded-xl bg-white/10 text-white w-12 h-12"
-          onClick={() => setShowControls(!showControls)} data-testid="button-controls-toggle">
+        <Button variant="ghost" size="icon"
+          className="rounded-xl bg-white/10 text-white w-12 h-12"
+          onClick={() => setShowControls(v => !v)}>
           {showControls ? <ChevronDown size={22} /> : <ChevronUp size={22} />}
         </Button>
       </div>
