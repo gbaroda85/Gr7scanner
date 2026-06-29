@@ -247,41 +247,39 @@ export default function Editor() {
     setCropMode(true);
   }, [edits.cropRect]);
 
-  // Crop handle mouse interaction
-  const onCropHandleMouseDown = useCallback((e: React.MouseEvent, handleId: string) => {
+  // Crop handle — unified pointer interaction (mouse + touch via setPointerCapture)
+  const onCropHandlePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>, handleId: string) => {
     e.preventDefault();
     e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
     setActiveCropHandle(handleId);
     cropDragStart.current = { mx: e.clientX, my: e.clientY, rect: { ...cropRect } };
-    const onMove = (me: MouseEvent) => {
-      if (!cropDragStart.current || !canvasRef.current) return;
-      const container = containerRef.current?.getBoundingClientRect();
-      if (!container) return;
-      const cw = canvasRef.current.getBoundingClientRect().width || 1;
-      const ch = canvasRef.current.getBoundingClientRect().height || 1;
-      const dx = (me.clientX - cropDragStart.current.mx) / cw;
-      const dy = (me.clientY - cropDragStart.current.my) / ch;
-      const r = { ...cropDragStart.current.rect };
-      const h = handleId;
-      if (h.includes('w')) { r.x = Math.max(0, Math.min(r.x + dx, r.x + r.w - 0.05)); r.w = cropDragStart.current.rect.w - dx; }
-      if (h.includes('e')) { r.w = Math.min(1 - r.x, Math.max(0.05, cropDragStart.current.rect.w + dx)); }
-      if (h.includes('n')) { r.y = Math.max(0, Math.min(r.y + dy, r.y + r.h - 0.05)); r.h = cropDragStart.current.rect.h - dy; }
-      if (h.includes('s')) { r.h = Math.min(1 - r.y, Math.max(0.05, cropDragStart.current.rect.h + dy)); }
-      r.x = Math.max(0, Math.min(1 - 0.05, r.x));
-      r.y = Math.max(0, Math.min(1 - 0.05, r.y));
-      r.w = Math.max(0.05, Math.min(1 - r.x, r.w));
-      r.h = Math.max(0.05, Math.min(1 - r.y, r.h));
-      setCropRect(r);
-    };
-    const onUp = () => {
-      setActiveCropHandle(null);
-      cropDragStart.current = null;
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-    };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
   }, [cropRect]);
+
+  const onCropHandlePointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>, handleId: string) => {
+    if (!cropDragStart.current || !canvasRef.current) return;
+    e.preventDefault();
+    const cw = canvasRef.current.getBoundingClientRect().width || 1;
+    const ch = canvasRef.current.getBoundingClientRect().height || 1;
+    const dx = (e.clientX - cropDragStart.current.mx) / cw;
+    const dy = (e.clientY - cropDragStart.current.my) / ch;
+    const r = { ...cropDragStart.current.rect };
+    const h = handleId;
+    if (h.includes('w')) { r.x = Math.max(0, Math.min(r.x + dx, r.x + r.w - 0.05)); r.w = cropDragStart.current.rect.w - dx; }
+    if (h.includes('e')) { r.w = Math.min(1 - r.x, Math.max(0.05, cropDragStart.current.rect.w + dx)); }
+    if (h.includes('n')) { r.y = Math.max(0, Math.min(r.y + dy, r.y + r.h - 0.05)); r.h = cropDragStart.current.rect.h - dy; }
+    if (h.includes('s')) { r.h = Math.min(1 - r.y, Math.max(0.05, cropDragStart.current.rect.h + dy)); }
+    r.x = Math.max(0, Math.min(0.95, r.x));
+    r.y = Math.max(0, Math.min(0.95, r.y));
+    r.w = Math.max(0.05, Math.min(1 - r.x, r.w));
+    r.h = Math.max(0.05, Math.min(1 - r.y, r.h));
+    setCropRect(r);
+  }, []);
+
+  const onCropHandlePointerUp = useCallback(() => {
+    setActiveCropHandle(null);
+    cropDragStart.current = null;
+  }, []);
 
   // Save all pages
   const handleSave = useCallback(async () => {
@@ -579,7 +577,7 @@ export default function Editor() {
                   ))}
                 </svg>
 
-                {/* Handles */}
+                {/* Handles — large tap targets for mobile touch */}
                 {CROP_HANDLES.map(h => {
                   const left = h.xProp === 'left' ? cropRect.x * 100
                     : h.xProp === 'right' ? (cropRect.x + cropRect.w) * 100
@@ -587,21 +585,39 @@ export default function Editor() {
                   const top = h.yProp === 'top' ? cropRect.y * 100
                     : h.yProp === 'bottom' ? (cropRect.y + cropRect.h) * 100
                     : (cropRect.y + cropRect.h / 2) * 100;
+                  const isActive = activeCropHandle === h.id;
                   return (
                     <div
                       key={h.id}
                       data-testid={`crop-handle-${h.id}`}
-                      onMouseDown={e => onCropHandleMouseDown(e, h.id)}
+                      onPointerDown={e => onCropHandlePointerDown(e, h.id)}
+                      onPointerMove={e => onCropHandlePointerMove(e, h.id)}
+                      onPointerUp={onCropHandlePointerUp}
+                      onPointerCancel={onCropHandlePointerUp}
                       style={{
                         position: 'absolute',
                         left: `${left}%`, top: `${top}%`,
                         transform: 'translate(-50%,-50%)',
                         cursor: h.cursor,
                         pointerEvents: 'auto',
-                        zIndex: 10,
+                        touchAction: 'none',
+                        zIndex: 20,
+                        // 44px touch target, 20px visible dot
+                        width: 44, height: 44,
+                        display: 'flex', alignItems: 'center', justifyContent: 'center',
                       }}
-                      className="w-3 h-3 bg-white rounded-sm border border-gray-400 shadow hover:bg-primary hover:border-primary transition-colors"
-                    />
+                    >
+                      <div style={{
+                        width: 20, height: 20,
+                        borderRadius: '50%',
+                        background: isActive ? 'var(--neon-cyan, #22d3ee)' : '#fff',
+                        border: `3px solid ${isActive ? '#22d3ee' : 'rgba(139,92,246,0.9)'}`,
+                        boxShadow: isActive
+                          ? '0 0 0 2px rgba(34,211,238,0.4), 0 2px 8px rgba(0,0,0,0.5)'
+                          : '0 0 0 2px rgba(139,92,246,0.3), 0 2px 8px rgba(0,0,0,0.5)',
+                        transition: 'background 0.15s, border-color 0.15s',
+                      }} />
+                    </div>
                   );
                 })}
               </div>
