@@ -11,7 +11,7 @@ import { useToast } from '@/hooks/use-toast';
 import {
   ArrowLeft, Save, Undo2, Redo2, RotateCw, RotateCcw,
   FlipHorizontal, FlipVertical, Crop, ZoomIn, ZoomOut,
-  Maximize2, Sparkles, Check, X,
+  Maximize2, Sparkles, Check, X, ChevronDown, ChevronUp,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
@@ -96,6 +96,9 @@ export default function Editor() {
   // Zoom & pan
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+
+  // Mobile panel collapse
+  const [showPanel, setShowPanel] = useState(false);
 
   // Crop mode
   const [cropMode, setCropMode] = useState(false);
@@ -331,17 +334,26 @@ export default function Editor() {
   return (
     <div className="fixed inset-0 bg-background flex flex-col md:flex-row z-50 overflow-hidden">
       {/* ── Sidebar ─────────────────────────────────────────────────────── */}
-      <div className="flex-shrink-0 w-full md:w-72 border-b md:border-b-0 md:border-r border-border bg-card flex flex-col max-h-[45vh] md:max-h-none md:h-full overflow-hidden">
+      <div className="flex-shrink-0 w-full md:w-72 border-b md:border-b-0 md:border-r border-border bg-card flex flex-col md:max-h-none md:h-full overflow-hidden">
         {/* Top bar */}
         <div className="h-14 flex items-center justify-between px-3 border-b border-border flex-shrink-0">
           <Button variant="ghost" size="icon" onClick={() => setLocation(`/scan/${id}`)}>
             <ArrowLeft size={18} />
           </Button>
-          <span className="font-medium text-sm truncate max-w-[120px]">{scan.name}</span>
-          <Button size="sm" onClick={handleSave} disabled={saving} className="shrink-0">
-            {saving ? <span className="w-4 h-4 rounded-full border-2 border-white/40 border-t-white animate-spin" /> : <><Save size={14} className="mr-1" />Save</>}
-          </Button>
+          <span className="font-medium text-sm truncate max-w-[100px]">{scan.name}</span>
+          <div className="flex items-center gap-1">
+            <Button size="sm" onClick={handleSave} disabled={saving} className="shrink-0">
+              {saving ? <span className="w-4 h-4 rounded-full border-2 border-white/40 border-t-white animate-spin" /> : <><Save size={14} className="mr-1" />Save</>}
+            </Button>
+            {/* Mobile toggle */}
+            <Button variant="ghost" size="icon" className="md:hidden" onClick={() => setShowPanel(p => !p)}>
+              {showPanel ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+            </Button>
+          </div>
         </div>
+
+        {/* Collapsible panel content — always visible on desktop, toggled on mobile */}
+        <div className={`${showPanel ? 'flex' : 'hidden'} md:flex flex-col flex-1 overflow-hidden`}>
 
         {/* Undo/Redo + Auto + Reset */}
         <div className="flex items-center gap-1 px-3 py-2 border-b border-border flex-shrink-0">
@@ -499,6 +511,7 @@ export default function Editor() {
             ))}
           </div>
         )}
+        </div>{/* end collapsible */}
       </div>
 
       {/* ── Canvas area ──────────────────────────────────────────────────── */}

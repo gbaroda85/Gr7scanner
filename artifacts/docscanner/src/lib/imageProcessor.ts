@@ -333,14 +333,8 @@ function applyFilterMode(data: Uint8ClampedArray, w: number, h: number, mode: Fi
       return out;
     }
     case 'bw': {
-      const out = new Uint8ClampedArray(data);
-      for (let i = 0; i < w * h; i++) {
-        const g = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
-        const v = g > 140 ? 255 : 0;
-        out[i * 4] = out[i * 4 + 1] = out[i * 4 + 2] = v;
-        out[i * 4 + 3] = 255;
-      }
-      return out;
+      // Adaptive threshold — handles uneven lighting perfectly for clean B&W scans
+      return adaptiveThreshold(data, w, h, 25, 12);
     }
     case 'sepia': {
       const out = new Uint8ClampedArray(data);
