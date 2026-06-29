@@ -6,10 +6,20 @@ export interface Point { x: number; y: number; }
 
 function clamp(v: number, lo = 0, hi = 255) { return Math.max(lo, Math.min(hi, v)); }
 
+// Simple LRU image cache — avoids re-decoding base64 on every slider move
+const _imgCache = new Map<string, HTMLImageElement>();
 export async function loadImage(src: string): Promise<HTMLImageElement> {
+  if (_imgCache.has(src)) return _imgCache.get(src)!;
   return new Promise((resolve, reject) => {
     const img = new Image();
-    img.onload = () => resolve(img);
+    img.onload = () => {
+      if (_imgCache.size >= 6) {
+        const oldest = _imgCache.keys().next().value;
+        if (oldest !== undefined) _imgCache.delete(oldest);
+      }
+      _imgCache.set(src, img);
+      resolve(img);
+    };
     img.onerror = reject;
     img.src = src;
   });
@@ -227,28 +237,85 @@ export function applyPerspectiveTransform(
   return result;
 }
 
-// ─── Adaptive Threshold ───────────────────────────────────────────────────────
+// ─── Fast Box Blur via Summed Area Table (O(n) regardless of radius) ─────────
+
+function boxBlurSAT(gray: Float32Array, w: number, h: number, radius: number): Float32Array {
+  const sat = new Float64Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      sat[y * w + x] = gray[y * w + x]
+        + (x > 0 ? sat[y * w + x - 1] : 0)
+        + (y > 0 ? sat[(y - 1) * w + x] : 0)
+        - (x > 0 && y > 0 ? sat[(y - 1) * w + x - 1] : 0);
+    }
+  }
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const y1 = Math.max(0, y - radius), y2 = Math.min(h - 1, y + radius);
+    for (let x = 0; x < w; x++) {
+      const x1 = Math.max(0, x - radius), x2 = Math.min(w - 1, x + radius);
+      const area = (x2 - x1 + 1) * (y2 - y1 + 1);
+      const sum = sat[y2 * w + x2]
+        - (x1 > 0 ? sat[y2 * w + x1 - 1] : 0)
+        - (y1 > 0 ? sat[(y1 - 1) * w + x2] : 0)
+        + (x1 > 0 && y1 > 0 ? sat[(y1 - 1) * w + x1 - 1] : 0);
+      out[y * w + x] = sum / area;
+    }
+  }
+  return out;
+}
+
+// ─── Adaptive Threshold (O(n) via SAT) ───────────────────────────────────────
 
 function adaptiveThreshold(data: Uint8ClampedArray, w: number, h: number, blockSize = 25, C = 10): Uint8ClampedArray {
   const half = Math.floor(blockSize / 2);
+  const gray = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    gray[i] = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
+  }
+  const mean = boxBlurSAT(gray, w, h, half);
   const out = new Uint8ClampedArray(data.length);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const idx = (y * w + x) * 4;
-      const gray = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-      let sum = 0, count = 0;
-      for (let ky = Math.max(0, y - half); ky <= Math.min(h - 1, y + half); ky++) {
-        for (let kx = Math.max(0, x - half); kx <= Math.min(w - 1, x + half); kx++) {
-          const ki = (ky * w + kx) * 4;
-          sum += 0.299 * data[ki] + 0.587 * data[ki + 1] + 0.114 * data[ki + 2];
-          count++;
-        }
-      }
-      const mean = sum / count;
-      const val = gray > mean - C ? 255 : 0;
-      out[idx] = out[idx + 1] = out[idx + 2] = val;
-      out[idx + 3] = 255;
+  for (let i = 0; i < w * h; i++) {
+    const val = gray[i] > mean[i] - C ? 255 : 0;
+    out[i * 4] = out[i * 4 + 1] = out[i * 4 + 2] = val;
+    out[i * 4 + 3] = 255;
+  }
+  return out;
+}
+
+// ─── Background Normalization ─────────────────────────────────────────────────
+// Estimates paper/background color via large-radius box blur, then divides each
+// pixel by the estimate so the background becomes white. Dark text/ink stays
+// dark; colored stamps & signatures KEEP their hue — no binary threshold.
+
+function backgroundNormalize(
+  data: Uint8ClampedArray, w: number, h: number,
+  radius: number, satBoost = 1.0
+): Uint8ClampedArray {
+  // Use luminance channel for bg estimation (single pass = faster)
+  const lum = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    lum[i] = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
+  }
+  const bg = boxBlurSAT(lum, w, h, radius);
+
+  const out = new Uint8ClampedArray(data.length);
+  for (let i = 0; i < w * h; i++) {
+    const bgVal = Math.max(bg[i], 16);
+    const scale = 248 / bgVal; // normalize bg → near-white (248 not 255 to avoid blown-out)
+    const r = clamp(data[i * 4] * scale);
+    const g = clamp(data[i * 4 + 1] * scale);
+    const b = clamp(data[i * 4 + 2] * scale);
+
+    if (satBoost > 1.0) {
+      const l = 0.299 * r + 0.587 * g + 0.114 * b;
+      out[i * 4]     = clamp(l + (r - l) * satBoost);
+      out[i * 4 + 1] = clamp(l + (g - l) * satBoost);
+      out[i * 4 + 2] = clamp(l + (b - l) * satBoost);
+    } else {
+      out[i * 4] = r; out[i * 4 + 1] = g; out[i * 4 + 2] = b;
     }
+    out[i * 4 + 3] = data[i * 4 + 3];
   }
   return out;
 }
@@ -322,7 +389,44 @@ function applyVignette(data: Uint8ClampedArray, w: number, h: number, amount: nu
 // ─── Filter Modes ────────────────────────────────────────────────────────────
 
 function applyFilterMode(data: Uint8ClampedArray, w: number, h: number, mode: FilterMode): Uint8ClampedArray {
+  // bg radius: ~1/6 of shorter side, clamped to reasonable range
+  const bgRadius = Math.max(20, Math.min(120, Math.floor(Math.min(w, h) / 6)));
+
   switch (mode) {
+
+    // ── Document: paper → pure white, text stays dark, stamps/sigs keep color ──
+    case 'document': {
+      // Step 1: background normalize (preserves color info)
+      const norm = backgroundNormalize(data, w, h, bgRadius, 1.0);
+      // Step 2: convert to grayscale + mild contrast push so text is crisp
+      const out = new Uint8ClampedArray(data.length);
+      for (let i = 0; i < w * h; i++) {
+        const g = 0.299 * norm[i * 4] + 0.587 * norm[i * 4 + 1] + 0.114 * norm[i * 4 + 2];
+        // S-curve: darken sub-200 tones, keep near-white as white
+        const v = clamp(g < 210 ? g * 0.82 : g);
+        out[i * 4] = out[i * 4 + 1] = out[i * 4 + 2] = v;
+        out[i * 4 + 3] = 255;
+      }
+      return out;
+    }
+
+    // ── ID Card: full colour, background → white, stamps/photos preserved ──────
+    case 'id_card': {
+      return backgroundNormalize(data, w, h, bgRadius, 1.0);
+    }
+
+    // ── Magic Color: Clear-Scanner style — white bg + vivid color pop ──────────
+    case 'magic_color': {
+      // Background normalize keeps colors; saturation boost makes them pop
+      return backgroundNormalize(data, w, h, bgRadius, 1.5);
+    }
+
+    // ── B & W: cleanest binary scan — fast adaptive threshold via SAT ─────────
+    case 'bw': {
+      return adaptiveThreshold(data, w, h, 25, 12);
+    }
+
+    // ── Grayscale ──────────────────────────────────────────────────────────────
     case 'grayscale': {
       const out = new Uint8ClampedArray(data);
       for (let i = 0; i < w * h; i++) {
@@ -332,65 +436,37 @@ function applyFilterMode(data: Uint8ClampedArray, w: number, h: number, mode: Fi
       }
       return out;
     }
-    case 'bw': {
-      // Adaptive threshold — handles uneven lighting perfectly for clean B&W scans
-      return adaptiveThreshold(data, w, h, 25, 12);
-    }
+
+    // ── Sepia ──────────────────────────────────────────────────────────────────
     case 'sepia': {
       const out = new Uint8ClampedArray(data);
       for (let i = 0; i < w * h; i++) {
         const r = data[i * 4], g = data[i * 4 + 1], b = data[i * 4 + 2];
-        out[i * 4] = clamp(r * 0.393 + g * 0.769 + b * 0.189);
+        out[i * 4]     = clamp(r * 0.393 + g * 0.769 + b * 0.189);
         out[i * 4 + 1] = clamp(r * 0.349 + g * 0.686 + b * 0.168);
         out[i * 4 + 2] = clamp(r * 0.272 + g * 0.534 + b * 0.131);
         out[i * 4 + 3] = data[i * 4 + 3];
       }
       return out;
     }
-    case 'document':
-    case 'id_card': {
-      return adaptiveThreshold(data, w, h, 21, 8);
-    }
+
+    // ── Photocopy: high-contrast grayscale ─────────────────────────────────────
     case 'photocopy': {
-      const gray = new Uint8ClampedArray(data);
+      const out = new Uint8ClampedArray(data);
       for (let i = 0; i < w * h; i++) {
         const g = clamp(0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2]);
-        const stretched = clamp((g - 100) * 2.5 + 128);
-        gray[i * 4] = gray[i * 4 + 1] = gray[i * 4 + 2] = stretched;
-        gray[i * 4 + 3] = 255;
-      }
-      return gray;
-    }
-    case 'magic_color': {
-      // Auto white balance + saturation boost
-      let rSum = 0, gSum = 0, bSum = 0, n = w * h;
-      for (let i = 0; i < n; i++) { rSum += data[i * 4]; gSum += data[i * 4 + 1]; bSum += data[i * 4 + 2]; }
-      const rAvg = rSum / n, gAvg = gSum / n, bAvg = bSum / n;
-      const avgGray = (rAvg + gAvg + bAvg) / 3;
-      const rScale = avgGray / (rAvg || 1);
-      const gScale = avgGray / (gAvg || 1);
-      const bScale = avgGray / (bAvg || 1);
-      const out = new Uint8ClampedArray(data);
-      for (let i = 0; i < n; i++) {
-        const r = clamp(data[i * 4] * rScale);
-        const g = clamp(data[i * 4 + 1] * gScale);
-        const b = clamp(data[i * 4 + 2] * bScale);
-        // HSL saturation boost
-        const max = Math.max(r, g, b), min = Math.min(r, g, b);
-        const l = (max + min) / 2;
-        const satBoost = 1.3;
-        const factor = l < 128 ? (l > 0 ? Math.min(l, satBoost * (l - min)) : 0) : 0;
-        out[i * 4] = clamp(r + (r - l) * 0.3 + factor * 0);
-        out[i * 4 + 1] = clamp(g + (g - l) * 0.3);
-        out[i * 4 + 2] = clamp(b + (b - l) * 0.3);
-        out[i * 4 + 3] = data[i * 4 + 3];
+        const stretched = clamp((g - 90) * 2.8 + 128);
+        out[i * 4] = out[i * 4 + 1] = out[i * 4 + 2] = stretched;
+        out[i * 4 + 3] = 255;
       }
       return out;
     }
+
+    // ── Receipt: tight adaptive threshold for thin thermal print ──────────────
     case 'receipt': {
-      // High contrast grayscale optimized for receipts
-      return adaptiveThreshold(data, w, h, 15, 5);
+      return adaptiveThreshold(data, w, h, 15, 6);
     }
+
     default:
       return data;
   }
